@@ -1,0 +1,1042 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PC Build Lab VR</title>
+<meta name="claude:search" content="A WebXR virtual-reality training game for Meta Quest that teaches how to assemble a desktop computer. The player studies a fully built PC, watches it come apart onto a workbench, then installs each component in the right order, with green and red feedback, hints after repeated mistakes, and a final power-on and boot test. Works with a mouse on a normal screen too. Also known as a PC building simulator or IT hardware assembly trainer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--ink:#eef2f6;--mute:#9fb0c0;--acc:#3ddc84}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden;background:#15181d;color:var(--ink);font:15px/1.45 Inter,system-ui,sans-serif}
+canvas{display:block}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+#hud{position:fixed;left:16px;top:14px;max-width:min(440px,calc(100vw - 32px));padding:12px 16px;border-radius:14px;background:rgba(10,13,18,.78);backdrop-filter:blur(6px);pointer-events:none}
+#hud h1{margin:0 0 2px;font-size:20px;line-height:1.15;font-weight:800}
+#hud p{margin:4px 0 0;color:var(--mute);font-size:13.5px}
+#hud b{color:var(--ink)}
+#load{position:fixed;inset:0;display:grid;place-items:center;background:#15181d;font-size:18px;color:var(--mute);z-index:5}
+</style>
+<div id="load">Loading the 3D workshop…</div>
+<div id="hud">
+  <h1>PC Build Lab · VR</h1>
+  <p><b>Quest 2:</b> press Enter VR. Point and hold the trigger to grab a part, then let go over the case. A quick tap grabs; a second tap drops it.</p>
+  <p><b>Mouse:</b> click a part, then click where it goes. Drag to look around, scroll to zoom.</p>
+  <p id="xrnote"></p>
+</div>
+
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+const V3 = THREE.Vector3;
+const S = 1.25;                 // training model is 125% of real size, easier to see in a headset
+const GREEN = new THREE.Color(0x22ff77), RED = new THREE.Color(0xff2a2a), AMBER = new THREE.Color(0xffb300), HOVER = new THREE.Color(0x5fc8ff);
+const now = () => performance.now() / 1000;
+
+try { await Promise.race([document.fonts.load('800 40px Inter'), new Promise(r => setTimeout(r, 1500))]); await document.fonts.load('400 40px Inter'); } catch (e) {}
+
+/* ---------------- renderer, scene, camera ---------------- */
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2a2d33);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.02, 60);
+camera.position.set(-0.2, 1.62, 1.05);
+const rig = new THREE.Group(); rig.add(camera); scene.add(rig);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(-0.25, 1.05, -0.75);
+controls.enableDamping = true; controls.maxPolarAngle = Math.PI * 0.85; controls.minDistance = 0.3; controls.maxDistance = 4;
+
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+const vrBtn = VRButton.createButton(renderer, { optionalFeatures: ['local-floor', 'bounded-floor'] });
+document.body.appendChild(vrBtn);
+if (!('xr' in navigator)) document.getElementById('xrnote').textContent = 'VR is not available in this browser. Open this page in the Meta Quest Browser to play in the headset.';
+
+/* ---------------- helpers ---------------- */
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647, (seed - 1) / 2147483646);
+const maxAniso = renderer.capabilities.getMaxAnisotropy();
+function tex(w, h, draw, repeat) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d'); draw(g, w, h);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = maxAniso;
+  if (repeat) { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(repeat[0], repeat[1]); }
+  t.userData = { canvas: c, ctx: g }; return t;
+}
+const std = (color, rough = .5, metal = 0, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal, ...extra });
+const B = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+const C = (r, h, seg = 24, r2) => new THREE.CylinderGeometry(r, r2 ?? r, h, seg);
+function add(parent, geo, mat, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.rotation.set(rx, ry, rz);
+  m.castShadow = true; m.receiveShadow = true; parent.add(m); return m;
+}
+function rr(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+function noise(g, w, h, n, a) { for (let i = 0; i < n; i++) { g.fillStyle = `rgba(${rnd() > .5 ? '255,255,255' : '0,0,0'},${rnd() * a})`; g.fillRect(rnd() * w, rnd() * h, 1 + rnd() * 2, 1 + rnd() * 2); } }
+function brushed(g, w, h, base, a = .08) { g.fillStyle = base; g.fillRect(0, 0, w, h); for (let i = 0; i < h; i++) { g.fillStyle = `rgba(${rnd() > .5 ? '255,255,255' : '0,0,0'},${rnd() * a})`; g.fillRect(0, i, w, 1); } }
+function wrapText(g, text, x, y, maxW, lh) {
+  const words = String(text).split(' '); let line = '', yy = y;
+  for (const w of words) { const t = line ? line + ' ' + w : w; if (g.measureText(t).width > maxW && line) { g.fillText(line, x, yy); line = w; yy += lh; } else line = t; }
+  if (line) g.fillText(line, x, yy); return yy + lh;
+}
+const F = (wt, px) => `${wt} ${px}px Inter, "Segoe UI", Arial, sans-serif`;
+
+/* ---------------- textures ---------------- */
+const floorTex = tex(1024, 1024, (g, W, H) => {
+  const rows = 8, rh = H / rows;
+  for (let r = 0; r < rows; r++) {
+    let x = -rnd() * 400;
+    while (x < W) {
+      const len = 300 + rnd() * 380, l = 34 + rnd() * 10;
+      g.fillStyle = `hsl(28,${28 + rnd() * 10}%,${l}%)`; g.fillRect(x, r * rh, len, rh);
+      for (let k = 0; k < 18; k++) { g.strokeStyle = `rgba(60,35,15,${.08 + rnd() * .12})`; g.lineWidth = 1 + rnd() * 2; g.beginPath(); const yy = r * rh + rnd() * rh; g.moveTo(x, yy); g.bezierCurveTo(x + len * .3, yy + rnd() * 8 - 4, x + len * .6, yy + rnd() * 8 - 4, x + len, yy + rnd() * 6 - 3); g.stroke(); }
+      g.fillStyle = 'rgba(20,12,6,.55)'; g.fillRect(x, r * rh, 2, rh); x += len;
+    }
+    g.fillStyle = 'rgba(20,12,6,.6)'; g.fillRect(0, r * rh, W, 2);
+  }
+  noise(g, W, H, 9000, .05);
+}, [5, 5]);
+const oakTex = tex(1024, 512, (g, W, H) => {
+  g.fillStyle = '#b48a5e'; g.fillRect(0, 0, W, H);
+  for (let i = 0; i < 160; i++) { g.strokeStyle = `rgba(${90 + rnd() * 40},${55 + rnd() * 25},${25},${.12 + rnd() * .2})`; g.lineWidth = .6 + rnd() * 2.2; g.beginPath(); const y = rnd() * H; g.moveTo(0, y); for (let x = 0; x <= W; x += 64) g.lineTo(x, y + Math.sin(x * .006 + i) * 6 + rnd() * 3); g.stroke(); }
+  noise(g, W, H, 6000, .05);
+});
+const matTex = tex(1024, 512, (g, W, H) => {
+  g.fillStyle = '#4a6472'; g.fillRect(0, 0, W, H); noise(g, W, H, 14000, .06);
+  g.strokeStyle = 'rgba(255,255,255,.18)'; g.lineWidth = 1.5;
+  for (let x = 32; x < W; x += 64) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+  for (let y = 32; y < H; y += 64) { g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+  g.fillStyle = 'rgba(255,230,120,.85)'; g.font = F(800, 26); g.fillText('ESD-SAFE WORK AREA', 30, H - 26);
+  g.beginPath(); g.arc(W - 60, H - 40, 18, 0, 7); g.fill();
+});
+const boardTex = tex(1024, 1280, (g, W, H) => {
+  const X = x => (x + 0.122) / 0.244 * W, Y = y => (0.1525 - y) / 0.305 * H, L = v => v / 0.244 * W;
+  g.fillStyle = '#15171a'; g.fillRect(0, 0, W, H); noise(g, W, H, 12000, .04);
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  for (let i = 0; i < 320; i++) {
+    let x = rnd() * W, y = rnd() * H; g.strokeStyle = `rgba(72,80,92,${.3 + rnd() * .35})`; g.lineWidth = 1 + rnd() * 2.2;
+    g.beginPath(); g.moveTo(x, y); for (let k = 0; k < 4; k++) { const a = Math.floor(rnd() * 8) * Math.PI / 4, len = 20 + rnd() * 130; x += Math.cos(a) * len; y += Math.sin(a) * len; g.lineTo(x, y); } g.stroke();
+  }
+  g.strokeStyle = 'rgba(105,114,126,.6)'; g.lineWidth = 1.6;
+  for (let i = 0; i < 30; i++) { const y0 = Y(0.105) + i * 8; g.beginPath(); g.moveTo(X(-0.01), y0); g.lineTo(X(0.012), y0); g.lineTo(X(0.022), y0 + 14); g.lineTo(X(0.03), y0 + 14); g.stroke(); }
+  for (let i = 0; i < 16; i++) { const x0 = X(-0.08) + i * 10; g.beginPath(); g.moveTo(x0, Y(0.035)); g.lineTo(x0, Y(-0.0)); g.lineTo(x0 + 18, Y(-0.03)); g.lineTo(x0 + 18, Y(-0.04)); g.stroke(); }
+  g.fillStyle = 'rgba(210,212,216,.6)';
+  for (let i = 0; i < 26; i++) { const r = 14 + (i % 3) * 3; g.fillStyle = 'rgba(60,62,68,.9)'; g.fillRect(X(-0.105) + (i % 2) * 28, Y(0.12) + Math.floor(i / 2) * 30, r, r); }
+  for (let i = 0; i < 160; i++) { const cx = X(-0.035) + (rnd() - .5) * L(0.09), cy = Y(0.065) + (rnd() - .5) * L(0.09); g.fillStyle = rnd() > .5 ? 'rgba(150,130,90,.9)' : 'rgba(40,40,44,.95)'; g.fillRect(cx, cy, 6 + rnd() * 6, 3 + rnd() * 3); }
+  g.strokeStyle = 'rgba(235,235,235,.75)'; g.fillStyle = 'rgba(235,235,235,.9)'; g.lineWidth = 2.2;
+  const rect = (x, y, w, h) => g.strokeRect(X(x - w / 2), Y(y + h / 2), L(w), L(h));
+  const t = (s, x, y, px = 18, rot = 0) => { g.save(); g.translate(X(x), Y(y)); g.rotate(rot); g.font = F(600, px); g.fillText(s, 0, 0); g.restore(); };
+  rect(-0.035, 0.065, 0.05, 0.05); t('CPU1  LGA-TRAIN', -0.062, 0.094);
+  ['DIMM_A1', 'DIMM_A2', 'DIMM_B1', 'DIMM_B2'].forEach((s, i) => t(s, 0.031 + i * 0.012, 0.145, 15, Math.PI / 2));
+  rect(-0.045, -0.05, 0.092, 0.012); t('PCIEX16_1', -0.088, -0.037);
+  rect(-0.075, -0.1, 0.028, 0.011); t('PCIEX1_1', -0.088, -0.088, 15);
+  rect(-0.035, -0.015, 0.084, 0.024); t('M2_1  PCIe 4.0 x4', -0.07, 0.003, 16);
+  t('ATX_PWR 24-PIN', 0.096, 0.072, 15, Math.PI / 2); t('CPU_PWR 8P', -0.116, 0.128, 15);
+  t('SATA6G 1-4', 0.1, -0.096, 14, Math.PI / 2); t('CPU_FAN', 0.0, 0.142, 15); t('CHA_FAN1', 0.085, -0.15, 14); t('BAT', 0.0, -0.108, 15);
+  t('PC BUILD LAB · TRAINING BOARD', -0.11, -0.135, 22); t('Rev 1.02  ATX', -0.11, -0.146, 15);
+  [[-0.115, 0.145], [0, 0.145], [0.115, 0.145], [-0.115, 0.02], [0.115, -0.03], [-0.115, -0.14], [0, -0.14], [0.115, -0.14]].forEach(([x, y]) => {
+    g.fillStyle = '#c9ced5'; g.beginPath(); g.arc(X(x), Y(y), 15, 0, 7); g.fill(); g.fillStyle = '#0b0c0e'; g.beginPath(); g.arc(X(x), Y(y), 8, 0, 7); g.fill();
+  });
+});
+const cpuTex = tex(512, 512, (g, W, H) => {
+  brushed(g, W, H, '#c7ccd2', .1);
+  g.fillStyle = 'rgba(40,44,50,.85)'; g.font = F(800, 46); g.fillText('X-CORE 9', 60, 150);
+  g.font = F(600, 30); g.fillText('8 cores · 16 threads', 60, 210); g.fillText('4.2 GHz · 65 W', 60, 255);
+  g.font = F(400, 24); g.fillText('TRAINING CPU  SR-7XQ2', 60, 320); g.fillText('L2401B917  ·  MALAY', 60, 356);
+  g.strokeStyle = 'rgba(40,44,50,.5)'; g.lineWidth = 6; g.strokeRect(20, 20, W - 40, H - 40);
+});
+const ramTex = tex(256, 1216, (g, W, H) => {
+  g.fillStyle = '#25282e'; g.fillRect(0, 0, W, H);
+  for (let i = 0; i < 40; i++) { g.fillStyle = `rgba(255,255,255,${.02 + rnd() * .03})`; g.fillRect(0, i * 30, W, 2); }
+  g.fillStyle = '#3a3f47'; for (let k = 0; k < 6; k++) { g.beginPath(); g.moveTo(0, 120 + k * 170); g.lineTo(W, 60 + k * 170); g.lineTo(W, 90 + k * 170); g.lineTo(0, 150 + k * 170); g.fill(); }
+  g.save(); g.translate(W / 2 + 20, H / 2); g.rotate(-Math.PI / 2);
+  g.fillStyle = '#eef2f6'; g.font = F(800, 70); g.textAlign = 'center'; g.fillText('DDR5 · 16 GB', 0, -10);
+  g.font = F(600, 38); g.fillStyle = '#ff8a3d'; g.fillText('6000 MT/s  CL30', 0, 46); g.restore();
+});
+const ssdTex = tex(1024, 280, (g, W, H) => {
+  g.fillStyle = '#111317'; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#ff8a3d'; g.fillRect(0, 0, 18, H);
+  g.fillStyle = '#eef2f6'; g.font = F(800, 64); g.fillText('NVMe SSD 1 TB', 70, 110);
+  g.font = F(600, 34); g.fillStyle = '#aab6c2'; g.fillText('M.2 2280 · PCIe 4.0 x4 · 7000 MB/s', 70, 170);
+  g.font = F(400, 26); g.fillText('S/N 50026B7686A1  ·  Do not remove label', 70, 225);
+  for (let i = 0; i < 9; i++) for (let j = 0; j < 9; j++) if (rnd() > .45) { g.fillStyle = '#e8e8e8'; g.fillRect(860 + i * 14, 80 + j * 14, 13, 13); }
+});
+const psuTex = tex(1024, 960, (g, W, H) => {
+  g.fillStyle = '#141518'; g.fillRect(0, 0, W, H); noise(g, W, H, 9000, .05);
+  g.fillStyle = '#d6dbe1'; g.font = F(800, 110); g.fillText('750 W', 70, 220);
+  g.font = F(600, 48); g.fillStyle = '#e1b84a'; g.fillText('80 PLUS GOLD', 74, 300);
+  g.fillStyle = '#9aa6b2'; g.font = F(600, 40); g.fillText('Fully modular power supply', 74, 370);
+  g.strokeStyle = '#4b525c'; g.lineWidth = 3; g.strokeRect(70, 450, W - 140, 380);
+  const rows = [['DC output', '+3.3V', '+5V', '+12V', '-12V', '+5Vsb'], ['Max load', '20A', '20A', '62.5A', '0.3A', '3A']];
+  g.font = F(400, 32); rows.forEach((r, i) => r.forEach((c, j) => { g.fillStyle = '#c3cbd4'; g.fillText(c, 95 + j * 150 - (j ? 0 : 0), 520 + i * 70); }));
+  g.fillText('AC input 100–240 V~ 10A 50/60 Hz', 95, 720); g.fillText('Total output: 750 W max', 95, 785);
+});
+const grillTex = tex(512, 512, (g, W, H) => {
+  g.fillStyle = '#141518'; g.fillRect(0, 0, W, H); g.strokeStyle = '#2f333a'; g.lineWidth = 10;
+  for (let r = 40; r < 240; r += 32) { g.beginPath(); g.arc(W / 2, H / 2, r, 0, 7); g.stroke(); }
+  for (let a = 0; a < 8; a++) { g.beginPath(); g.moveTo(W / 2, H / 2); g.lineTo(W / 2 + Math.cos(a * .785) * 240, H / 2 + Math.sin(a * .785) * 240); g.stroke(); }
+});
+const modTex = tex(512, 320, (g, W, H) => {
+  g.fillStyle = '#141518'; g.fillRect(0, 0, W, H);
+  const port = (x, y, n) => { for (let i = 0; i < n; i++) { g.fillStyle = '#050506'; g.fillRect(x + (i % (n / 2)) * 22, y + Math.floor(i / (n / 2)) * 22, 18, 18); } };
+  port(30, 40, 24); port(330, 40, 8); port(330, 140, 8); port(30, 160, 12); port(30, 240, 6); port(330, 240, 8);
+  g.fillStyle = '#9aa6b2'; g.font = F(600, 18); g.fillText('MB 24P', 30, 30); g.fillText('CPU 8P', 330, 30); g.fillText('PCIE', 330, 135); g.fillText('SATA / PERIF', 30, 152);
+});
+const hddTex = tex(1024, 700, (g, W, H) => {
+  brushed(g, W, H, '#b9bec5', .08);
+  g.fillStyle = '#f2f2ee'; rr(g, 60, 60, W - 120, H - 200, 14); g.fill();
+  g.fillStyle = '#1d2b3a'; g.font = F(800, 72); g.fillText('2 TB SATA HDD', 100, 160);
+  g.font = F(600, 36); g.fillStyle = '#3b4b5c'; g.fillText('3.5-inch · 7200 RPM · 256 MB cache · 6 Gb/s', 100, 220);
+  g.font = F(400, 28); g.fillText('Handle with care. Do not drop.', 100, 280); g.fillText('S/N ZFL3K8QW   Firmware SC60', 100, 330);
+  for (let i = 0; i < 70; i++) { g.fillStyle = '#111'; g.fillRect(100 + i * 9, 380, rnd() > .5 ? 4 : 2, 90); }
+});
+const gpuEdgeTex = tex(1024, 128, (g, W, H) => {
+  g.fillStyle = '#1b1e23'; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#2c3138'; for (let i = 0; i < 30; i++) g.fillRect(i * 36, 0, 2, H);
+  g.fillStyle = '#eef2f6'; g.font = F(800, 54); g.fillText('GRAPHICS  12 GB', 60, 84);
+  g.fillStyle = '#ff8a3d'; g.font = F(600, 40); g.fillText('GDDR6 · 192-bit', 560, 84);
+});
+const backplateTex = tex(1024, 448, (g, W, H) => {
+  brushed(g, W, H, '#2a2e34', .07);
+  g.strokeStyle = 'rgba(255,255,255,.12)'; g.lineWidth = 3;
+  for (let i = 0; i < 12; i++) { g.beginPath(); g.moveTo(i * 90, 0); g.lineTo(i * 90 + 160, H); g.stroke(); }
+  g.fillStyle = 'rgba(238,242,246,.75)'; g.font = F(800, 52); g.fillText('PC BUILD LAB', 620, 260);
+});
+const finTex = tex(64, 512, (g, W, H) => { for (let x = 0; x < W; x += 4) { g.fillStyle = x % 8 ? '#9ea4ab' : '#3a3f45'; g.fillRect(x, 0, 4, H); } }, [8, 1]);
+const meshTex = tex(512, 512, (g, W, H) => {
+  g.fillStyle = '#1e2024'; g.fillRect(0, 0, W, H); g.fillStyle = '#050607';
+  for (let y = 0; y < H; y += 14) for (let x = (y / 14) % 2 ? 7 : 0; x < W; x += 14) { g.beginPath(); g.arc(x, y, 4.6, 0, 7); g.fill(); }
+}, [4, 4]);
+const rearTex = tex(512, 560, (g, W, H) => {
+  g.fillStyle = '#1b1d21'; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#08090a'; g.fillRect(300, 60, 80, 190);
+  for (let i = 0; i < 7; i++) g.fillRect(70 + i * 30, 300, 18, 140);
+  g.beginPath(); g.arc(150, 140, 75, 0, 7); g.fill(); g.fillStyle = '#1b1d21';
+  for (let r = 18; r < 75; r += 14) { g.strokeStyle = '#1b1d21'; g.lineWidth = 4; g.beginPath(); g.arc(150, 140, r, 0, 7); g.stroke(); }
+  g.fillStyle = '#08090a'; g.fillRect(60, 470, 190, 80);
+});
+const coolerTopTex = tex(256, 512, (g, W, H) => {
+  brushed(g, W, H, '#2b2f35', .06);
+  g.save(); g.translate(W / 2, H / 2); g.rotate(-Math.PI / 2); g.textAlign = 'center';
+  g.fillStyle = '#e8ecf0'; g.font = F(800, 48); g.fillText('TOWER-120', 0, 0);
+  g.fillStyle = '#ff8a3d'; g.font = F(600, 26); g.fillText('4 heat pipes · 220 W TDP', 0, 44); g.restore();
+});
+const braidTex = tex(128, 128, (g, W, H) => {
+  g.fillStyle = '#0e0f11'; g.fillRect(0, 0, W, H); g.strokeStyle = '#2d3037'; g.lineWidth = 5;
+  for (let i = -W; i < W * 2; i += 16) { g.beginPath(); g.moveTo(i, 0); g.lineTo(i + H, H); g.stroke(); g.beginPath(); g.moveTo(i + H, 0); g.lineTo(i, H); g.stroke(); }
+}, [30, 2]);
+
+/* ---------------- room ---------------- */
+const floor = add(scene, new THREE.PlaneGeometry(12, 12), std(0xffffff, .62, 0, { map: floorTex }), 0, 0, 0, -Math.PI / 2);
+floor.castShadow = false;
+const wallMat = std(0xc4bfb5, .92);
+[[0, 1.5, -3.2, 0], [-3.2, 1.5, 0, Math.PI / 2], [3.2, 1.5, 0, -Math.PI / 2], [0, 1.5, 3.2, Math.PI]].forEach(([x, y, z, ry]) => {
+  const w = add(scene, new THREE.PlaneGeometry(6.4, 3), wallMat, x, y, z, 0, ry); w.castShadow = false;
+  const b = add(scene, B(6.4, .09, .02), std(0xeeeae2, .6), 0, 0, 0); b.position.set(x, .045, z); b.rotation.y = ry; b.translateZ(.01);
+});
+add(scene, new THREE.PlaneGeometry(6.4, 6.4), std(0xe9e6df, .95), 0, 3, 0, Math.PI / 2).castShadow = false;
+for (const [x, z] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) add(scene, B(1.1, .02, .55), new THREE.MeshBasicMaterial({ color: 0xfff6e8 }), x * 1.1, 2.99, z * 1.1);
+const pegboard = add(scene, B(2.2, .9, .02), std(0x2d3138, .7), -0.6, 1.75, -3.18);
+const posterTex = tex(1024, 640, (g, W, H) => {
+  g.fillStyle = '#11151b'; g.fillRect(0, 0, W, H); g.fillStyle = '#3ddc84'; g.font = F(800, 70); g.fillText('Build order', 60, 110);
+  g.fillStyle = '#dfe6ee'; g.font = F(600, 34);
+  ['1 Power supply', '2 Motherboard', '3 CPU', '4–5 Memory', '6 CPU cooler', '7 M.2 SSD', '8 Graphics card', '9 Hard drive', '10–11 Power cables', '12 Side panel'].forEach((s, i) => g.fillText(s, 60 + (i > 4 ? 470 : 0), 200 + (i % 5) * 80));
+});
+add(scene, new THREE.PlaneGeometry(1.2, .75), std(0xffffff, .8, 0, { map: posterTex }), 2.25, 1.6, -3.18);
+
+const hemi = new THREE.HemisphereLight(0xfff4e6, 0x3b3530, 0.9); scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff1dd, 2.4); sun.position.set(1.2, 3.2, 1.4);
+sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.01;
+Object.assign(sun.shadow.camera, { left: -2, right: 2, top: 2, bottom: -2, near: .5, far: 8 }); scene.add(sun);
+const fill = new THREE.PointLight(0xdde8ff, 1.2, 4, 1.6); fill.position.set(-0.6, 1.9, 0.3); scene.add(fill);
+
+/* ---------------- furniture ---------------- */
+function makeTable(w, d, h, topMat) {
+  const g = new THREE.Group(); const metal = std(0x2a2c30, .4, .8);
+  add(g, B(w, .035, d), topMat, 0, h - .0175, 0);
+  for (const sx of [-1, 1]) {
+    add(g, B(.05, h - .035, .05), metal, sx * (w / 2 - .06), (h - .035) / 2, -d / 2 + .08);
+    add(g, B(.05, h - .035, .05), metal, sx * (w / 2 - .06), (h - .035) / 2, d / 2 - .08);
+    add(g, B(.05, .04, d - .1), metal, sx * (w / 2 - .06), .03, 0);
+  }
+  add(g, B(w - .12, .05, .02), metal, 0, h - .08, -d / 2 + .08);
+  return g;
+}
+const desk = makeTable(1.6, .75, .74, std(0xffffff, .55, 0, { map: oakTex }));
+desk.position.set(0.62, 0, -1.0); desk.rotation.y = -0.33; scene.add(desk);
+const bench = makeTable(1.5, .75, .76, std(0x9aa1a8, .6, .3));
+bench.position.set(-1.05, 0, -0.35); bench.rotation.y = 1.13; scene.add(bench);
+add(bench, B(1.46, .003, .71), std(0xffffff, .85, 0, { map: matTex }), 0, .7615, 0).castShadow = false;
+const BENCH_TOP = 0.763;
+scene.updateMatrixWorld(true);
+
+/* ---------------- shared bits: fans and RGB ---------------- */
+const rgbMats = [], spinners = [];
+function rgbMat() { const m = std(0xf2f2f2, .3, 0, { emissive: 0x000000 }); m.userData.rgb = true; rgbMats.push(m); return m; }
+const fanBlade = std(0x1c1d20, .45, .05, { side: THREE.DoubleSide });
+function makeFan(size, rgb = true) {
+  const g = new THREE.Group(), t = size * .21, fm = std(0x121315, .55, .1), bw = size * .08;
+  add(g, B(size, bw, t), fm, 0, (size - bw) / 2, 0); add(g, B(size, bw, t), fm, 0, -(size - bw) / 2, 0);
+  add(g, B(bw, size, t), fm, (size - bw) / 2, 0, 0); add(g, B(bw, size, t), fm, -(size - bw) / 2, 0, 0);
+  const ring = new THREE.TorusGeometry(size * .455, size * .02, 8, 48);
+  add(g, ring, rgb ? rgbMat() : fm, 0, 0, t * .5); add(g, ring, fm, 0, 0, -t * .5);
+  for (let i = 0; i < 4; i++) { const s = add(g, B(size * .5, size * .025, size * .02), fm, 0, 0, -t * .45); s.rotation.z = i * Math.PI / 2 + Math.PI / 4; s.translateX(size * .25); }
+  const rotor = new THREE.Group(); g.add(rotor);
+  add(rotor, C(size * .16, t * .8, 28), std(0x18191b, .4, .2), 0, 0, 0, Math.PI / 2);
+  add(rotor, new THREE.CircleGeometry(size * .12, 28), std(0x30333a, .35, .5), 0, 0, t * .41);
+  const bg = new THREE.BoxGeometry(size * .3, size * .14, .0012);
+  for (let i = 0; i < 7; i++) { const p = new THREE.Group(); p.rotation.z = i * Math.PI * 2 / 7; rotor.add(p); const b = add(p, bg, fanBlade, size * .3, 0, 0); b.rotation.x = .45; b.rotation.z = .25; b.castShadow = false; }
+  spinners.push({ rotor, speed: 0 });
+  return g;
+}
+function cable(points, r, mat) {
+  const curve = new THREE.CatmullRomCurve3(points.map(p => new V3(...p)));
+  const m = new THREE.Mesh(new THREE.TubeGeometry(curve, 48, r, 10, false), mat); m.castShadow = true; return m;
+}
+const braidMat = std(0xffffff, .7, .1, { map: braidTex });
+
+/* ---------------- the case ---------------- */
+const caseGroup = new THREE.Group(); caseGroup.scale.setScalar(S);
+caseGroup.position.set(0.38, 0.74, -0.02); desk.add(caseGroup);
+const steel = std(0x1b1d21, .45, .7), inner = std(0x17191c, .6, .55);
+add(caseGroup, B(.42, .46, .006), inner, 0, .23, -.102);
+add(caseGroup, B(.42, .006, .21), [steel, steel, std(0xffffff, .55, .5, { map: meshTex }), steel, steel, steel], 0, .457, 0);
+add(caseGroup, B(.42, .006, .21), steel, 0, .003, 0);
+const frontMesh = meshTex.clone(); frontMesh.needsUpdate = true; frontMesh.repeat.set(2, 4);
+add(caseGroup, B(.012, .46, .21), [std(0xffffff, .55, .5, { map: frontMesh }), steel, steel, steel, steel, steel], .204, .23, 0);
+add(caseGroup, B(.006, .46, .21), [steel, std(0xffffff, .6, .5, { map: rearTex }), steel, steel, steel, steel], -.207, .23, 0);
+add(caseGroup, B(.42, .012, .006), steel, 0, .451, .102); add(caseGroup, B(.42, .012, .006), steel, 0, .009, .102);
+add(caseGroup, B(.012, .46, .006), steel, .198, .23, .102); add(caseGroup, B(.012, .46, .006), steel, -.204, .23, .102);
+for (const x of [-.17, .17]) for (const z of [-.08, .08]) add(caseGroup, C(.012, .012, 20), std(0x0c0c0d, .8), x, -.006, z);
+add(caseGroup, B(.004, .44, .008), rgbMat(), .197, .23, .085);
+const brass = std(0xc8a24a, .3, 1);
+[[-0.115, 0.145], [0, 0.145], [0.115, 0.145], [-0.115, 0.02], [0.115, -0.03], [-0.115, -0.14], [0, -0.14], [0.115, -0.14]].forEach(([x, y]) => add(caseGroup, C(.0032, .007, 12), brass, -.045 + x, .27 + y, -.0955, Math.PI / 2));
+for (const y of [.42, .3, .18]) add(caseGroup, B(.012, .045, .004), std(0x0a0a0a, .9), .095, y, -.097);
+const rail = std(0x2b2e33, .5, .7);
+for (const z of [-.06, .045]) add(caseGroup, B(.15, .004, .01), rail, .12, .031, z);
+add(caseGroup, B(.004, .05, .12), rail, .2, .055, -.01);
+const f1 = makeFan(.12); f1.rotation.y = Math.PI / 2; f1.position.set(.185, .325, 0); caseGroup.add(f1);
+const f2 = makeFan(.12); f2.rotation.y = Math.PI / 2; f2.position.set(.185, .195, 0); caseGroup.add(f2);
+const f3 = makeFan(.12, false); f3.rotation.y = -Math.PI / 2; f3.position.set(-.19, .36, 0); caseGroup.add(f3);
+const powerBtn = add(caseGroup, C(.009, .004, 32), std(0x2a2d32, .3, .8), .165, .462, .04);
+const powerRingMat = std(0x222222, .3, 0, { emissive: 0x000000 });
+add(caseGroup, new THREE.TorusGeometry(.0105, .0012, 8, 32), powerRingMat, .165, .4625, .04, Math.PI / 2);
+powerBtn.userData.power = true;
+const resetBtn = add(caseGroup, C(.004, .003, 20), std(0x2a2d32, .3, .8), .165, .461, .01);
+const caseCables = new THREE.Group(); caseGroup.add(caseCables);
+
+/* ---------------- component builders (each in its own local frame) ---------------- */
+const gold = std(0xd4af37, .25, 1), chrome = std(0xc0c4c9, .28, 1), black = std(0x0f1012, .6, .1);
+
+function buildPSU() {
+  const g = new THREE.Group(), body = std(0x16171a, .55, .35);
+  add(g, B(.15, .086, .14), [std(0xffffff, .6, .2, { map: modTex }), body, body, std(0xffffff, .5, .3, { map: grillTex }), std(0xffffff, .55, .3, { map: psuTex }), body]);
+  add(g, B(.004, .028, .038), black, -.077, .018, -.035);
+  add(g, B(.004, .012, .016), std(0x880000, .4), -.077, .018, .012);
+  return g;
+}
+function buildBoard() {
+  const g = new THREE.Group(), edge = std(0x0d0e10, .7);
+  add(g, B(.244, .305, .0016), [edge, edge, edge, edge, new THREE.MeshStandardMaterial({ map: boardTex, roughness: .6, metalness: .2 }), edge]);
+  const sx = -.035, sy = .065;
+  add(g, B(.034, .034, .0016), std(0x8a6f3c, .35, .8), sx, sy, .0016);
+  add(g, B(.045, .006, .004), chrome, sx, sy + .0195, .0028); add(g, B(.045, .006, .004), chrome, sx, sy - .0195, .0028);
+  add(g, B(.006, .045, .004), chrome, sx + .0195, sy, .0028); add(g, B(.006, .045, .004), chrome, sx - .0195, sy, .0028);
+  add(g, C(.0012, .05, 8), chrome, sx + .026, sy, .003);
+  const hs = std(0x2b2f35, .32, .85), groove = std(0x111316, .6);
+  add(g, B(.085, .022, .028), hs, sx, .112, .0148); add(g, B(.02, .072, .028), hs, -.087, .06, .0148);
+  for (let i = 0; i < 5; i++) add(g, B(.086, .0012, .002), groove, sx, .104 + i * .004, .0288);
+  add(g, B(.022, .15, .038), std(0x1d2024, .4, .65), -.111, .065, .0198);
+  add(g, B(.0222, .15, .004), std(0xff8a3d, .4, .2, { emissive: 0x401800 }), -.111, .065, .0385);
+  const slotMat = std(0x2b2e33, .6), slotAlt = std(0x40464e, .6), latch = std(0x9aa0a8, .5);
+  [.035, .047, .059, .071].forEach((x, i) => { add(g, B(.0062, .133, .0072), i % 2 ? slotAlt : slotMat, x, .055, .0044); add(g, B(.0066, .006, .009), latch, x, .124, .0053); add(g, B(.0066, .006, .009), latch, x, -.014, .0053); });
+  add(g, B(.0098, .052, .014), black, .112, .04, .0078);
+  add(g, B(.019, .0085, .012), black, -.095, .14, .0068);
+  add(g, B(.089, .0075, .011), std(0x16181b, .5), -.045, -.05, .0063);
+  add(g, B(.091, .0088, .0094), chrome, -.045, -.05, .0055);
+  add(g, B(.025, .0075, .011), std(0x16181b, .5), -.075, -.1, .0063);
+  add(g, B(.004, .022, .004), black, -.077, -.015, .0028);
+  add(g, C(.0025, .004, 12), brass, .005, -.015, .0028, Math.PI / 2);
+  add(g, B(.05, .045, .012), std(0x2b2f35, .28, .9), .06, -.09, .0068);
+  add(g, B(.03, .006, .0005), std(0xff8a3d, .4, .2, { emissive: 0x401800 }), .06, -.09, .013);
+  for (let i = 0; i < 4; i++) add(g, B(.008, .0055, .009), black, .114, -.115 - i * .009, .0053);
+  add(g, C(.01, .003, 24), chrome, .02, -.125, .0024, Math.PI / 2);
+  const cap = std(0x1b1b1d, .3, .6);
+  for (let i = 0; i < 9; i++) add(g, C(.0033, .008, 12), cap, -.07 + i * .0075, .029, .0048, Math.PI / 2);
+  for (let i = 0; i < 6; i++) add(g, C(.0035, .009, 12), std(0xc9a43a, .3, .9), -.112 + (i % 2) * .01, -.11 - Math.floor(i / 2) * .011, .0053, Math.PI / 2);
+  add(g, B(.006, .004, .006), black, .0, .135, .0038);
+  return g;
+}
+function buildCPU() {
+  const g = new THREE.Group(), side = std(0xc8ccd2, .3, 1);
+  add(g, B(.0375, .0375, .0012), std(0x2f6b3a, .55, .15), 0, 0, .0006);
+  add(g, B(.03, .03, .003), [side, side, side, side, new THREE.MeshStandardMaterial({ map: cpuTex, roughness: .26, metalness: 1 }), side], 0, 0, .0027);
+  add(g, new THREE.CircleGeometry(.0025, 3), gold, -.0165, -.0165, .00125, 0, 0, Math.PI / 4);
+  return g;
+}
+function buildRAM() {
+  const g = new THREE.Group();
+  add(g, B(.0012, .133, .031), std(0x1e5b33, .55), 0, 0, .0155);
+  add(g, B(.0014, .12, .004), gold, 0, 0, .002);
+  const sp = std(0x2a2d33, .35, .85), lab = new THREE.MeshStandardMaterial({ map: ramTex, roughness: .4, metalness: .7 });
+  add(g, B(.0016, .133, .028), [lab, sp, sp, sp, sp, sp], .0016, 0, .019);
+  add(g, B(.0016, .133, .028), [sp, lab, sp, sp, sp, sp], -.0016, 0, .019);
+  add(g, B(.0046, .133, .005), rgbMat(), 0, 0, .0355);
+  return g;
+}
+function buildCooler() {
+  const g = new THREE.Group();
+  add(g, B(.04, .04, .008), std(0xd0d4d9, .22, 1), 0, 0, .004);
+  add(g, B(.078, .012, .004), std(0x24262a, .4, .8), 0, 0, .0095);
+  const cu = std(0xc87533, .26, 1);
+  for (const dx of [-.012, -.004, .004, .012]) add(g, C(.003, .152, 14), cu, dx, 0, .083, Math.PI / 2);
+  const fins = []; for (let i = 0; i < 55; i++) { const f = B(.05, .125, .0004); f.translate(0, 0, .035 + i * .0022); fins.push(f); }
+  add(g, mergeGeometries(fins), std(0xd9dde2, .3, 1));
+  const capM = std(0x1a1c1f, .4, .6);
+  add(g, B(.052, .127, .004), [capM, capM, capM, capM, new THREE.MeshStandardMaterial({ map: coolerTopTex, roughness: .4, metalness: .6 }), capM], 0, 0, .157);
+  const fan = makeFan(.12); fan.rotation.y = Math.PI / 2; fan.position.set(.0375, 0, .095); g.add(fan);
+  return g;
+}
+function buildM2() {
+  const g = new THREE.Group();
+  add(g, B(.08, .022, .0008), std(0x1a3d2a, .55), 0, 0, .0004);
+  add(g, B(.006, .02, .00085), gold, -.037, 0, .0004);
+  add(g, B(.066, .02, .0014), [black, black, black, black, new THREE.MeshStandardMaterial({ map: ssdTex, roughness: .5 }), black], .004, 0, .0015);
+  return g;
+}
+function buildGPU() {
+  const g = new THREE.Group(), L = .27, cx = .05, H = .117, cz = .0665;
+  add(g, B(L, .0016, H), std(0x1a1d20, .6), cx, 0, cz);
+  add(g, B(.085, .0017, .009), gold, 0, 0, .0045);
+  const bpM = std(0x2a2e34, .35, .8);
+  add(g, B(L, .003, H), [bpM, bpM, new THREE.MeshStandardMaterial({ map: backplateTex, roughness: .35, metalness: .8 }), bpM, bpM, bpM], cx, .0025, cz);
+  add(g, B(L - .012, .024, H - .008), std(0xffffff, .4, .8, { map: finTex }), cx, -.014, cz);
+  const sh = new THREE.Shape(); sh.moveTo(-L / 2, -H / 2); sh.lineTo(L / 2, -H / 2); sh.lineTo(L / 2, H / 2); sh.lineTo(-L / 2, H / 2); sh.closePath();
+  for (const dx of [-.09, 0, .09]) { const h = new THREE.Path(); h.absarc(dx, 0, .042, 0, Math.PI * 2, true); sh.holes.push(h); }
+  const shroud = add(g, new THREE.ExtrudeGeometry(sh, { depth: .006, bevelEnabled: true, bevelThickness: .001, bevelSize: .001, bevelSegments: 2 }), std(0x1c1f24, .38, .45), cx, -.03, cz, Math.PI / 2);
+  for (const dx of [-.09, 0, .09]) { const f = makeFan(.08, false); f.rotation.x = Math.PI / 2; f.position.set(cx + dx, -.03, cz); g.add(f); }
+  const edgeM = std(0x1c1f24, .38, .45);
+  add(g, B(L, .03, .004), [edgeM, edgeM, edgeM, edgeM, new THREE.MeshStandardMaterial({ map: gpuEdgeTex, roughness: .4, metalness: .4 }), edgeM], cx, -.018, cz + H / 2 + .002);
+  add(g, B(L, .03, .004), edgeM, cx, -.018, cz - H / 2 + .004);
+  add(g, B(.14, .004, .003), rgbMat(), cx - .02, -.033, cz + H / 2 + .0035);
+  add(g, B(.002, .02, .12), chrome, -.087, -.008, .068);
+  for (let i = 0; i < 4; i++) add(g, B(.003, .008, .014), black, -.089, -.006, .025 + i * .024);
+  add(g, B(.022, .008, .009), black, .13, -.005, .1295);
+  return g;
+}
+function buildHDD() {
+  const g = new THREE.Group(), al = std(0xb9bec5, .32, .9);
+  add(g, B(.147, .026, .101), [al, al, new THREE.MeshStandardMaterial({ map: hddTex, roughness: .4, metalness: .6 }), std(0x1f4a35, .6), al, al]);
+  add(g, B(.003, .006, .016), black, -.0745, -.006, -.03); add(g, B(.003, .006, .024), black, -.0745, -.006, .0);
+  return g;
+}
+function buildPlug(w, h, r) {
+  const g = new THREE.Group();
+  add(g, B(w, h, .02), std(0x111214, .5, .1), 0, 0, .01);
+  add(g, B(w * .4, .004, .006), std(0x111214, .5, .1), 0, h / 2 + .002, .012);
+  const tail = cable([[0, 0, .019], [0, 0, .04], [.004, -.004, .065]], r, braidMat); g.add(tail);
+  g.tail = tail; return g;
+}
+function buildPanel() {
+  const g = new THREE.Group();
+  const glass = new THREE.MeshPhysicalMaterial({ color: 0x1f262e, roughness: .04, metalness: 0, transparent: true, opacity: .26, clearcoat: 1, clearcoatRoughness: .05, envMapIntensity: 2, depthWrite: false });
+  const gm = add(g, B(.41, .45, .004), glass); gm.castShadow = false; gm.renderOrder = 2;
+  const fr = std(0x0b0c0d, .5, .4);
+  add(g, B(.415, .012, .0045), fr, 0, .2215, 0); add(g, B(.415, .012, .0045), fr, 0, -.2215, 0);
+  add(g, B(.012, .455, .0045), fr, .2015, 0, 0); add(g, B(.012, .455, .0045), fr, -.2015, 0, 0);
+  for (const x of [-.19, .19]) for (const y of [-.21, .21]) add(g, C(.006, .006, 18), chrome, x, y, .004, Math.PI / 2);
+  return g;
+}
+
+/* ---------------- slots (where each part belongs, in case coordinates) ---------------- */
+const bp = (x, y, z) => new V3(-.045 + x, .27 + y, -.088 + z);
+const Q = (x = 0, y = 0, z = 0) => new THREE.Quaternion().setFromEuler(new THREE.Euler(x, y, z));
+const R = Math.PI / 2;
+const slots = [
+  { id: 'psu', kind: 'psu', name: 'Power supply (PSU)', short: 'Power supply', pos: new V3(-.12, .0495, -.01), build: buildPSU, bench: [-.2, -.18, 0, 0, 0], label: [-.33, .06], hint: 'The PSU sits flat in the bottom-rear corner of the case, with its fan facing down and its label facing you.', post: 'Power supply: 750 W, rails stable' },
+  { id: 'board', kind: 'board', name: 'Motherboard', short: 'Motherboard', pos: bp(0, 0, 0), build: buildBoard, bench: [-.52, -.08, -R, 0, 0], label: [.33, .25], hint: 'Line the motherboard up with the brass standoffs on the back wall, with the orange I/O cover toward the rear of the case.', post: 'Motherboard: PC Build Lab ATX training board' },
+  { id: 'cpu', kind: 'cpu', name: 'Processor (CPU)', short: 'Processor', pos: bp(-.035, .065, .0028), build: buildCPU, bench: [-.62, .25, -R, 0, 0], label: [-.33, .32], hint: 'The CPU drops into the square socket near the top of the board. Match the gold triangle on the chip to the corner mark.', post: 'CPU: X-Core 9, 8 cores @ 4.2 GHz' },
+  { id: 'ramA', kind: 'ram', name: 'Memory stick (RAM) #1', short: 'Memory #1', pos: bp(.047, .055, .003), build: buildRAM, bench: [-.24, .23, 0, 0, R], label: [.33, .45], hint: 'Memory goes in the long slots to the right of the CPU. Use slot A2, the second slot from the CPU.', post: 'Memory: slot A2, 16 GB DDR5' },
+  { id: 'ramB', kind: 'ram', name: 'Memory stick (RAM) #2', short: 'Memory #2', pos: bp(.071, .055, .003), build: buildRAM, bench: [-.24, .3, 0, 0, R], label: [.33, .39], hint: 'The second stick goes in slot B2, the slot furthest from the CPU, so the pair runs in dual channel.', post: 'Memory: slot B2, 16 GB DDR5 (dual channel)' },
+  { id: 'cooler', kind: 'cooler', name: 'CPU cooler', short: 'CPU cooler', pos: bp(-.035, .065, .007), build: buildCooler, bench: [.06, .12, -R, 0, 0], label: [-.33, .39], hint: 'The cooler sits directly on top of the CPU, with its fan facing the front of the case.', post: 'CPU fan: 1250 RPM, CPU 38 °C' },
+  { id: 'm2', kind: 'm2', name: 'M.2 NVMe SSD', short: 'M.2 SSD', pos: bp(-.035, -.015, .0032), build: buildM2, bench: [-.44, .26, -R, 0, 0], label: [-.33, .25], hint: 'The M.2 slot is the small horizontal connector between the CPU socket and the long graphics card slot.', post: 'Boot drive: NVMe SSD 1 TB' },
+  { id: 'gpu', kind: 'gpu', name: 'Graphics card (GPU)', short: 'Graphics card', pos: bp(-.045, -.05, .0068), build: buildGPU, bench: [.1, -.2, 0, 0, 0], label: [-.33, .18], hint: 'The graphics card goes in the long steel-reinforced PCIe x16 slot under the M.2 slot, fans facing down.', post: 'Graphics: 12 GB GDDR6 on PCIe x16' },
+  { id: 'hdd', kind: 'hdd', name: 'Hard drive (HDD)', short: 'Hard drive', pos: new V3(.12, .046, -.01), build: buildHDD, bench: [-.2, .08, 0, 0, 0], label: [.33, .06], hint: 'The 3.5-inch hard drive rests on the rails of the drive cage at the front-bottom of the case.', post: 'Storage: SATA HDD 2 TB on port 1' },
+  { id: 'p24', kind: 'p24', name: '24-pin motherboard power cable', short: '24-pin power', pos: bp(.112, .04, .0148), build: () => buildPlug(.0105, .052, .008), bench: [.34, .24, 0, R, 0], label: [.33, .32], hint: 'The wide 24-pin plug goes into the tall connector on the right edge of the motherboard.', post: 'Board power: 24-pin connected' },
+  { id: 'p8', kind: 'p8', name: '8-pin CPU power cable', short: '8-pin CPU power', pos: bp(-.095, .14, .0128), build: () => buildPlug(.0195, .009, .0045), bench: [.5, .24, 0, R, 0], label: [-.33, .46], hint: 'The 8-pin CPU power plug goes into the small connector in the top-left corner of the motherboard.', post: 'CPU power: 8-pin connected' },
+  { id: 'panel', kind: 'panel', name: 'Glass side panel', short: 'Side panel', pos: new V3(0, .23, .107), build: buildPanel, bench: [.5, -.31, 0, 0, 0], label: [.33, .14], hint: 'Close the case: the glass side panel covers the open side of the case that faces you.', post: 'Chassis: side panel closed, airflow OK' },
+];
+slots.forEach((s, i) => { s.index = i; s.quat = Q(); s.filled = false; });
+
+// cables that appear once their part is installed
+const sataRed = std(0xb5121b, .5, .1), flat = std(0x101113, .6, .1);
+slots.find(s => s.id === 'p24').reveal = [cable([[.067, .31, -.053], [.07, .31, -.02], [.11, .25, .03], [.11, .15, .04], [.03, .1, .05], [-.044, .06, .035]], .0075, braidMat)];
+slots.find(s => s.id === 'p8').reveal = [cable([[-.14, .41, -.059], [-.14, .43, -.03], [-.17, .42, .075], [-.17, .25, .08], [-.14, .12, .075], [-.06, .075, .06], [-.044, .065, .045]], .0045, braidMat)];
+slots.find(s => s.id === 'hdd').reveal = [cable([[.046, .05, -.035], [.035, .08, -.06], [.055, .12, -.075], [.069, .135, -.078]], .0025, sataRed), cable([[.046, .04, .012], [0, .036, .03], [-.044, .04, .02]], .003, flat)];
+slots.find(s => s.id === 'gpu').reveal = [cable([[.04, .215, .047], [.04, .23, .07], [.115, .2, .066], [.115, .12, .066], [.02, .1, .066], [-.044, .07, .05]], .005, braidMat)];
+slots.forEach(s => (s.reveal || []).forEach(m => { m.visible = false; caseCables.add(m); }));
+
+/* ---------------- build parts, zones, bench poses ---------------- */
+const parts = [], ownerMap = new WeakMap();
+const zoneMatBase = { transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide };
+const benchQuatBase = bench.quaternion.clone();
+for (const s of slots) {
+  const p = s.build();
+  const matMap = new Map();
+  p.traverse(o => { if (o.isMesh) { const ms = Array.isArray(o.material) ? o.material : [o.material]; const nm = ms.map(m => { if (m.userData.rgb || m === fanBlade) return m; if (!matMap.has(m)) matMap.set(m, m.clone()); return matMap.get(m); }); o.material = Array.isArray(o.material) ? nm : nm[0]; } });
+  const part = { obj: p, kind: s.kind, name: s.name, home: s, mats: [...matMap.values()].filter(m => 'emissive' in m), state: 'installed', tail: p.tail };
+  ownerMap.set(p, part);
+  // local bounding box
+  p.updateMatrixWorld(true);
+  part.box = new THREE.Box3().setFromObject(p); part.center = part.box.getCenter(new V3()); part.size = part.box.getSize(new V3());
+  // bench pose: rest on the mat, centred on its spot
+  const [bx, bz, rx, ry, rz] = s.bench;
+  const want = bench.localToWorld(new V3(bx, 0, bz));
+  const q = benchQuatBase.clone().multiply(Q(rx, ry, rz));
+  scene.add(p); p.position.copy(want); p.quaternion.copy(q); p.scale.setScalar(S); p.updateMatrixWorld(true);
+  const wb = new THREE.Box3().setFromObject(p), wc = wb.getCenter(new V3());
+  p.position.x += want.x - wc.x; p.position.z += want.z - wc.z; p.position.y += BENCH_TOP + .002 - wb.min.y;
+  part.bench = { pos: p.position.clone(), quat: q.clone() };
+  part.labelPos = new V3(want.x, BENCH_TOP + (wb.max.y - wb.min.y) + .045, want.z);
+  // zone: invisible box where the part belongs
+  const zone = new THREE.Mesh(B(part.size.x + .012, part.size.y + .012, part.size.z + .012), new THREE.MeshBasicMaterial({ ...zoneMatBase, color: 0xffffff }));
+  zone.position.copy(s.pos).add(part.center.clone().applyQuaternion(s.quat)); zone.quaternion.copy(s.quat);
+  zone.userData.slot = s; zone.renderOrder = 3; caseGroup.add(zone);
+  s.zone = zone; s.radius = part.size.length() / 2 * S; s.part = part;
+  parts.push(part);
+}
+
+/* ---------------- monitor, keyboard, mouse ---------------- */
+const SW = 1280, SH = 720;
+const screenTex = tex(SW, SH, (g) => { g.fillStyle = '#000'; g.fillRect(0, 0, SW, SH); });
+const scr = screenTex.userData.ctx;
+const monitor = new THREE.Group(); monitor.position.set(-.38, .74, -.18); desk.add(monitor);
+const alu = std(0x8d939b, .35, .9);
+add(monitor, new RoundedBoxGeometry(.625, .37, .022, 2, .004), std(0x0d0e10, .45, .3), 0, .33, 0);
+add(monitor, B(.3, .2, .035), std(0x15161a, .5, .3), 0, .32, -.024);
+const screen = new THREE.Mesh(new THREE.PlaneGeometry(.606, .341), new THREE.MeshBasicMaterial({ map: screenTex, toneMapped: false }));
+screen.position.set(0, .335, .0115); monitor.add(screen);
+add(monitor, B(.05, .23, .02), alu, 0, .135, -.05); add(monitor, new RoundedBoxGeometry(.24, .012, .18, 2, .004), alu, 0, .006, -.04);
+const monLedMat = std(0x111111, .3, 0, { emissive: 0x000000 });
+add(monitor, new THREE.SphereGeometry(.0025, 10, 10), monLedMat, .29, .152, .012);
+const kb = new THREE.Group(); kb.position.set(-.36, .74, .17); desk.add(kb);
+add(kb, new RoundedBoxGeometry(.44, .016, .14, 2, .004), std(0x1a1b1e, .5, .4), 0, .008, 0);
+const keys = []; for (let r = 0; r < 6; r++) for (let c = 0; c < 18; c++) { if (r === 5 && c > 3 && c < 11 && c !== 4) continue; const w = r === 5 && c === 4 ? .124 : .0175; const k = new THREE.BoxGeometry(w, .008, .0175); k.translate(-.2 + c * .0205 + (r === 5 && c === 4 ? .053 : 0), .02, -.055 + r * .021); keys.push(k); }
+add(kb, mergeGeometries(keys), std(0x2a2c31, .55, .1));
+const mouse = add(desk, new THREE.SphereGeometry(.03, 24, 16), std(0x1d1e21, .35, .2), -.02, .755, .18); mouse.scale.set(1, .55, 1.6);
+add(desk, new RoundedBoxGeometry(.26, .003, .21, 2, .001), std(0x24272c, .9), -.02, .7415, .17).castShadow = false;
+add(desk, C(.045, .1, 24, .04), std(0x7f5a3a, .8), -.72, .79, -.2);
+const plant = new THREE.Group(); plant.position.set(-.72, .84, -.2); desk.add(plant);
+for (let i = 0; i < 9; i++) { const l = add(plant, new THREE.SphereGeometry(.045, 10, 8), std(0x3f7d3a, .7), 0, .02, 0); l.scale.set(.35, 1.2, .12); l.rotation.set(rnd() - .5, i * .7, rnd() * .8 - .4); l.translateY(.04); }
+
+/* ---------------- labels ---------------- */
+function labelSprite(text, sub) {
+  const t = tex(512, 128, (g, W, H) => { g.fillStyle = 'rgba(12,16,22,.86)'; rr(g, 4, 4, W - 8, H - 8, 26); g.fill(); g.fillStyle = '#eef2f6'; g.font = F(800, 40); g.textAlign = 'center'; g.fillText(text, W / 2, sub ? 58 : 78); if (sub) { g.fillStyle = '#9fb0c0'; g.font = F(400, 28); g.fillText(sub, W / 2, 98); } });
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, depthTest: false, transparent: true })); s.renderOrder = 10; s.scale.set(.16, .04, 1); return s;
+}
+for (const p of parts) { p.label = labelSprite(p.home.short); p.label.position.copy(p.labelPos); p.label.visible = false; scene.add(p.label); }
+const callouts = new THREE.Group(); caseGroup.add(callouts);
+for (const s of slots) {
+  const lp = new V3(s.label[0], s.label[1], .17); const sp = labelSprite(s.short); sp.position.copy(lp); sp.scale.set(.15 / S, .0375 / S, 1); callouts.add(sp);
+  const anchor = s.zone.position.clone();
+  const lg = new THREE.BufferGeometry().setFromPoints([anchor, new V3(lp.x * .82, lp.y, lp.z * .9), lp]);
+  const ln = new THREE.Line(lg, new THREE.LineBasicMaterial({ color: 0xdfe8f0, transparent: true, opacity: .7, depthTest: false })); ln.renderOrder = 9; callouts.add(ln);
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(.0035, 10, 8), new THREE.MeshBasicMaterial({ color: 0x3ddc84, depthTest: false })); dot.position.copy(anchor); dot.renderOrder = 9; callouts.add(dot);
+}
+
+/* ---------------- in-world UI panel ---------------- */
+const PW = 1280, PH = 720;
+const panelTex = tex(PW, PH, () => { }); const pg = panelTex.userData.ctx;
+const panel = new THREE.Group(); panel.position.set(.05, 1.62, -1.55); panel.lookAt(0, 1.45, 0); scene.add(panel);
+const panelMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.06, .596), new THREE.MeshBasicMaterial({ map: panelTex, transparent: true, toneMapped: false })); panel.add(panelMesh);
+const buttons = [];
+for (let i = 0; i < 4; i++) {
+  const t = tex(480, 150, () => { });
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(.24, .075), new THREE.MeshBasicMaterial({ map: t, transparent: true, toneMapped: false }));
+  m.position.set(-.39 + i * .26, -.355, .002); panel.add(m);
+  const b = { mesh: m, tex: t, id: null, label: '', enabled: false, hover: false, key: '' }; m.userData.button = b; buttons.push(b);
+}
+function drawButton(b) {
+  const key = [b.label, b.enabled, b.hover, b.primary].join('|'); if (key === b.key) return; b.key = key;
+  const g = b.tex.userData.ctx; g.clearRect(0, 0, 480, 150);
+  b.mesh.visible = !!b.label; if (!b.label) return;
+  g.fillStyle = !b.enabled ? 'rgba(40,46,54,.75)' : b.primary ? (b.hover ? '#5cf09f' : '#3ddc84') : (b.hover ? '#3a4656' : 'rgba(24,30,38,.92)');
+  rr(g, 4, 4, 472, 142, 40); g.fill();
+  g.strokeStyle = b.enabled ? (b.primary ? '#3ddc84' : '#6b7b8c') : '#3a424c'; g.lineWidth = 4; g.stroke();
+  g.fillStyle = !b.enabled ? '#6c7783' : b.primary ? '#06210f' : '#eef2f6'; g.font = F(800, 44); g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(b.label, 240, 78);
+  b.tex.needsUpdate = true;
+}
+function setButtons(list) { buttons.forEach((b, i) => { const d = list[i] || {}; b.id = d.id || null; b.label = d.label || ''; b.enabled = d.enabled !== false && !!d.label; b.primary = !!d.primary; drawButton(b); }); }
+
+/* ---------------- game state ---------------- */
+const LEVELS = [
+  { name: 'Desktop computer', ready: true, note: 'Available now · 12 components' },
+  { name: 'Wi-Fi router', ready: false, note: 'Coming next: antennas, board, ports, power' },
+  { name: 'Network switch', ready: false, note: 'Planned: rack ears, PSU, port modules, fans' },
+  { name: 'Network hub', ready: false, note: 'Planned' },
+  { name: 'Server cabinet', ready: false, note: 'Planned: rails, PDU, patch panel, servers' },
+];
+const state = { phase: 'intro', stepMistakes: 0, total: 0, hints: 0, hintOffered: false, hintShown: false, t0: 0, tEnd: 0, msg: '', msgColor: '#9fb0c0', menu: false, powered: true, boot: null };
+const currentSlot = () => slots.find(s => !s.filled);
+const lc = n => n.replace(/^[A-Z][a-z]/, m => m.toLowerCase());
+const fmtTime = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+function say(msg, color = '#9fb0c0') { state.msg = msg; state.msgColor = color; drawPanel(); }
+
+function drawPanel() {
+  const g = pg; g.clearRect(0, 0, PW, PH);
+  g.fillStyle = 'rgba(11,15,20,.93)'; rr(g, 6, 6, PW - 12, PH - 12, 40); g.fill();
+  g.strokeStyle = 'rgba(255,255,255,.12)'; g.lineWidth = 3; g.stroke();
+  g.textBaseline = 'alphabetic'; g.textAlign = 'left';
+  g.fillStyle = '#8fa3b8'; g.font = F(600, 30); g.fillText('Level 1 · Desktop computer', 56, 76);
+  if (state.menu) {
+    g.fillStyle = '#eef2f6'; g.font = F(800, 56); g.fillText('Choose a device', 56, 150);
+    LEVELS.forEach((l, i) => { const y = 230 + i * 86; g.fillStyle = l.ready ? 'rgba(61,220,132,.14)' : 'rgba(255,255,255,.05)'; rr(g, 56, y - 52, PW - 112, 72, 18); g.fill(); g.fillStyle = l.ready ? '#3ddc84' : '#eef2f6'; g.font = F(800, 36); g.fillText(`${i + 1}  ${l.name}`, 84, y - 4); g.fillStyle = '#9fb0c0'; g.font = F(400, 28); g.textAlign = 'right'; g.fillText(l.note, PW - 84, y - 6); g.textAlign = 'left'; });
+    panelTex.needsUpdate = true; return;
+  }
+  const leftW = 700; let y = 150;
+  const cur = currentSlot();
+  let title = '', body = '';
+  if (state.phase === 'intro') { title = 'A complete, working PC'; body = 'Study it first: every label shows where a part lives. When you are ready, take it apart and rebuild it in the right order. Correct parts glow green, wrong ones glow red.'; }
+  else if (state.phase === 'disassembling') { title = 'Taking it apart…'; body = 'Watch where each part comes from. Everything is being laid out on the workbench to your left.'; }
+  else if (state.phase === 'build') { title = `Step ${cur.index + 1} of ${slots.length}`; body = `Install the ${lc(cur.name)}. Grab it from the workbench and place it in the case.`; }
+  else if (state.phase === 'power') { title = 'Ready to power on'; body = 'Every part is installed. Press the round power button on top of the case.'; }
+  else if (state.phase === 'booting') { title = 'Powering on…'; body = 'Watch the monitor: the PC checks every component before Windows starts.'; }
+  else if (state.phase === 'done') { const stars = state.total === 0 && state.hints === 0 ? 3 : state.total <= 3 ? 2 : 1; title = 'Build complete'; body = `Windows started correctly and every component passed its check. Time ${fmtTime(state.tEnd - state.t0)} · ${state.total} mistake${state.total === 1 ? '' : 's'} · ${state.hints} hint${state.hints === 1 ? '' : 's'}. Rating: ${'★'.repeat(stars)}${'☆'.repeat(3 - stars)}`; }
+  g.fillStyle = '#eef2f6'; g.font = F(800, 58); g.fillText(title, 56, y); y += 62;
+  g.fillStyle = '#c9d4de'; g.font = F(400, 32); y = wrapText(g, body, 56, y, leftW - 56, 42) + 6;
+  if (state.phase === 'build' || state.phase === 'power') {
+    const done = slots.filter(s => s.filled).length;
+    g.fillStyle = 'rgba(255,255,255,.08)'; rr(g, 56, y, leftW - 56, 16, 8); g.fill();
+    g.fillStyle = '#3ddc84'; rr(g, 56, y, Math.max(16, (leftW - 56) * done / slots.length), 16, 8); g.fill(); y += 56;
+    g.fillStyle = '#9fb0c0'; g.font = F(600, 28);
+    g.fillText(`Mistakes this step ${state.stepMistakes}   ·   Total ${state.total}   ·   ${fmtTime(now() - state.t0)}`, 56, y); y += 34;
+  }
+  if (state.msg) { g.font = F(600, 30); const lines = []; g.fillStyle = state.msgColor; y = wrapText(g, state.msg, 56, y + 18, leftW - 56, 38); }
+  if (state.hintShown && cur && state.phase === 'build') { g.fillStyle = 'rgba(255,179,0,.14)'; const hy = y + 4; rr(g, 46, hy, leftW - 36, 128, 18); g.fill(); g.fillStyle = '#ffc247'; g.font = F(800, 28); g.fillText('Hint', 66, hy + 38); g.font = F(400, 27); g.fillStyle = '#ffe2a3'; wrapText(g, cur.hint, 66, hy + 74, leftW - 76, 34); }
+  // checklist
+  const x0 = 760; g.font = F(800, 30); g.fillStyle = '#eef2f6'; g.fillText('Build checklist', x0, 76);
+  slots.forEach((s, i) => {
+    const yy = 124 + i * 41; const isCur = cur === s && state.phase === 'build';
+    const intro = state.phase === 'intro' || state.phase === 'disassembling';
+    g.fillStyle = s.filled && !intro ? '#3ddc84' : isCur ? '#ffc247' : '#56616d';
+    g.beginPath(); g.arc(x0 + 12, yy - 10, 11, 0, 7); g.fill();
+    g.fillStyle = s.filled && !intro ? '#0b0f14' : '#0b0f14'; g.font = F(800, 16); g.textAlign = 'center'; g.fillText(s.filled && !intro ? '✓' : String(i + 1), x0 + 12, yy - 4); g.textAlign = 'left';
+    g.fillStyle = isCur ? '#ffe2a3' : s.filled && !intro ? '#cfe9da' : '#a9b6c2'; g.font = F(isCur ? 800 : 400, 27); g.fillText(s.short, x0 + 36, yy);
+  });
+  panelTex.needsUpdate = true;
+}
+function refreshButtons() {
+  if (state.menu) return setButtons([{ id: 'back', label: 'Back', primary: true }, { id: 'lvl1', label: 'Desktop PC' }]);
+  const p = state.phase;
+  if (p === 'intro') setButtons([{ id: 'apart', label: 'Take it apart', primary: true }, { id: 'levels', label: 'Devices' }]);
+  else if (p === 'disassembling' || p === 'booting') setButtons([{ id: 'x', label: 'Please wait', enabled: false }]);
+  else if (p === 'build') setButtons([{ id: 'hint', label: state.hintShown ? 'Hint shown' : 'Show hint', enabled: state.hintOffered && !state.hintShown, primary: state.hintOffered && !state.hintShown }, { id: 'restart', label: 'Restart' }, { id: 'show', label: 'See finished PC' }, { id: 'levels', label: 'Devices' }]);
+  else if (p === 'power') setButtons([{ id: 'restart', label: 'Restart' }, { id: 'levels', label: 'Devices' }]);
+  else if (p === 'done') setButtons([{ id: 'again', label: 'Build again', primary: true }, { id: 'show', label: 'Reset view' }, { id: 'levels', label: 'Devices' }]);
+}
+
+/* ---------------- audio + haptics ---------------- */
+let AC = null, hum = null;
+function initAudio() { if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { } } try { AC && AC.resume(); } catch (e) { } }
+function tone(f, d, type = 'sine', v = .15, when = 0, f2) {
+  if (!AC) return; const t = AC.currentTime + when, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t); if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + d);
+  g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(v, t + .012); g.gain.exponentialRampToValueAtTime(.0001, t + d);
+  o.connect(g).connect(AC.destination); o.start(t); o.stop(t + d + .03);
+}
+const sfx = {
+  ok() { tone(660, .12, 'sine', .2); tone(990, .2, 'sine', .2, .1); },
+  bad() { tone(190, .22, 'square', .07); tone(140, .3, 'square', .07, .13); },
+  pick() { tone(520, .06, 'triangle', .12); },
+  click() { tone(880, .04, 'triangle', .1); },
+  post() { tone(1000, .16, 'square', .06); },
+  win() { [523, 659, 784, 1047].forEach((f, i) => tone(f, .25, 'sine', .16, i * .12)); },
+};
+function humOn() {
+  if (!AC || hum) return; const len = AC.sampleRate * 2, buf = AC.createBuffer(1, len, AC.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  const src = AC.createBufferSource(); src.buffer = buf; src.loop = true; const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 380; const g = AC.createGain(); g.gain.value = .0001;
+  src.connect(lp).connect(g).connect(AC.destination); src.start(); g.gain.exponentialRampToValueAtTime(.045, AC.currentTime + 1.5); hum = { src, g };
+}
+function humOff() { if (!hum || !AC) return; const h = hum; hum = null; h.g.gain.exponentialRampToValueAtTime(.0001, AC.currentTime + .8); setTimeout(() => { try { h.src.stop(); } catch (e) { } }, 900); }
+function haptic(hand, v, ms) { try { hand.src?.gamepad?.hapticActuators?.[0]?.pulse?.(v, ms); } catch (e) { } }
+
+/* ---------------- tweens + effects ---------------- */
+const tweens = [];
+function cancelTween(obj) { for (let i = tweens.length - 1; i >= 0; i--) if (tweens[i].obj === obj) tweens.splice(i, 1); }
+function tween(obj, { pos, quat, scale, dur = .6, arc = 0, delay = 0, done }) {
+  cancelTween(obj);
+  tweens.push({ obj, p1: pos ? pos.clone() : null, q1: quat ? quat.clone() : null, s1: scale ? scale.clone() : null, t0: now() + delay, dur, arc, done, started: false });
+}
+function updateTweens() {
+  const t = now();
+  for (let i = tweens.length - 1; i >= 0; i--) {
+    const w = tweens[i]; let k = (t - w.t0) / w.dur; if (k < 0) continue;
+    if (!w.started) { w.started = true; w.p0 = w.obj.position.clone(); w.q0 = w.obj.quaternion.clone(); w.s0 = w.obj.scale.clone(); if (!w.p1) w.p1 = w.p0; if (!w.q1) w.q1 = w.q0; if (!w.s1) w.s1 = w.s0; }
+    if (k > 1) k = 1; const e = k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+    w.obj.position.lerpVectors(w.p0, w.p1, e); w.obj.position.y += Math.sin(Math.PI * e) * w.arc;
+    w.obj.quaternion.slerpQuaternions(w.q0, w.q1, e); w.obj.scale.lerpVectors(w.s0, w.s1, e);
+    if (k === 1) { tweens.splice(i, 1); w.done && w.done(); }
+  }
+}
+const isTweening = obj => tweens.some(w => w.obj === obj);
+function flash(part, color, dur) { part.flash = { color, t0: now(), dur }; }
+function zoneFlash(zone, color) { zone.userData.flash = { color, t0: now(), dur: .9 }; }
+
+/* ---------------- hint ghost ---------------- */
+const ghostMat = new THREE.MeshBasicMaterial({ color: 0xffc247, transparent: true, opacity: .35, depthWrite: false });
+let ghost = null, hintPart = null;
+function showHint() {
+  const cur = currentSlot(); if (!cur) return;
+  state.hintShown = true; state.hints++;
+  hintPart = parts.find(p => p.kind === cur.kind && p.state === 'bench') || parts.find(p => p.kind === cur.kind && p.state !== 'installed');
+  ghost = cur.part.obj.clone(true); ghost.traverse(o => { if (o.isMesh) { o.material = ghostMat; o.castShadow = false; } });
+  ghost.position.copy(cur.pos); ghost.quaternion.copy(cur.quat); ghost.scale.set(1, 1, 1); caseGroup.add(ghost);
+  say('Follow the yellow outline in the case. The right part is pulsing on the bench.', '#ffc247'); refreshButtons();
+}
+function clearHint() { if (ghost) { caseGroup.remove(ghost); ghost = null; } hintPart = null; state.hintShown = false; state.hintOffered = false; }
+
+/* ---------------- placement logic ---------------- */
+function partWorldCenter(part, out = new V3()) { return out.copy(part.center).applyMatrix4(part.obj.matrixWorld); }
+function returnToBench(part, delay = 0) {
+  scene.attach(part.obj); part.state = 'returning';
+  tween(part.obj, { pos: part.bench.pos, quat: part.bench.quat, scale: new V3(S, S, S), dur: .75, arc: .12, delay, done: () => { part.state = 'bench'; } });
+}
+function install(part, slot, instant = false) {
+  slot.filled = true; slot.occupant = part; part.state = 'installed'; part.slot = slot;
+  caseGroup.attach(part.obj);
+  const fin = () => { (slot.reveal || []).forEach(m => m.visible = true); if (part.tail) part.tail.visible = false; };
+  if (instant) { part.obj.position.copy(slot.pos); part.obj.quaternion.copy(slot.quat); part.obj.scale.set(1, 1, 1); fin(); return; }
+  tween(part.obj, { pos: slot.pos, quat: slot.quat, scale: new V3(1, 1, 1), dur: .45, done: () => { fin(); flash(part, GREEN, 1.6); zoneFlash(slot.zone, GREEN); } });
+}
+function evaluate(part, zone) {
+  if (!zone) { returnToBench(part); say('Put back on the bench. Aim at the case to install a part.'); return; }
+  const slot = zone.userData.slot, cur = currentSlot();
+  const okKind = slot.kind === part.kind;
+  const inOrder = slots.every(s => s.filled || s.index >= slot.index || s.kind === part.kind);
+  if (okKind && inOrder) {
+    install(part, slot); sfx.ok(); state.stepMistakes = 0; clearHint();
+    if (currentSlot()) { say(`Correct: ${part.name} installed.`, '#3ddc84'); }
+    else { state.phase = 'power'; say('Correct! The case is closed and every part is in place.', '#3ddc84'); }
+    refreshButtons(); return true;
+  }
+  state.stepMistakes++; state.total++;
+  flash(part, RED, 1.1); zoneFlash(zone, RED); sfx.bad();
+  const reason = okKind ? `Right place, wrong order. The ${lc(cur.name)} has to go in first.`
+    : part.kind === cur.kind ? `That is not where the ${lc(part.name)} goes.`
+    : `Not yet. The next part to install is the ${lc(cur.name)}.`;
+  returnToBench(part, .35);
+  if (state.stepMistakes > 2 && !state.hintShown) { state.hintOffered = true; say(reason + ' Stuck? Press Show hint.', '#ff6b6b'); }
+  else say(reason, '#ff6b6b');
+  refreshButtons(); return false;
+}
+
+/* ---------------- phases ---------------- */
+function setPower(on) {
+  state.powered = on;
+  powerRingMat.emissive.set(on ? 0x2aa8ff : 0x000000); powerRingMat.emissiveIntensity = on ? 2.5 : 0;
+  monLedMat.emissive.set(on ? 0x2aa8ff : 0xff8a00); monLedMat.emissiveIntensity = on ? 1.6 : .6;
+  if (on) humOn(); else humOff();
+}
+function assembleAll() {
+  tweens.length = 0; clearHint();
+  for (const s of slots) { s.filled = false; }
+  for (const p of parts) install(p, p.home, true);
+  slots.forEach(s => s.filled = true);
+}
+function startIntro() {
+  state.phase = 'intro'; state.menu = false; state.msg = '';
+  assembleAll(); callouts.visible = true; setPower(true); drawScreen('desktop'); refreshButtons(); drawPanel();
+}
+function disassemble() {
+  state.phase = 'disassembling'; state.menu = false; callouts.visible = false; setPower(false); drawScreen('nosignal');
+  state.screenOffAt = now() + 2.5;
+  tween(caseGroup, { quat: new THREE.Quaternion(), dur: .6 });
+  slots.forEach(s => (s.reveal || []).forEach(m => m.visible = false));
+  const order = [...slots].reverse(); let d = .5;
+  order.forEach(s => { const p = s.occupant; s.filled = false; s.occupant = null; if (p.tail) p.tail.visible = true; returnToBench(p, d); d += .32; });
+  setTimeout(() => { state.phase = 'build'; state.t0 = now(); state.total = 0; state.hints = 0; state.stepMistakes = 0; clearHint(); say('Start with the power supply. It goes in first so its cables can be routed later.'); refreshButtons(); }, (d + .8) * 1000);
+  refreshButtons(); drawPanel();
+}
+function restartBuild() {
+  for (const h of hands) if (h.held) { h.held = null; }
+  clearHint();
+  for (const s of slots) { s.filled = false; s.occupant = null; (s.reveal || []).forEach(m => m.visible = false); }
+  for (const p of parts) { if (p.tail) p.tail.visible = true; if (p.state !== 'bench') returnToBench(p); }
+  state.phase = 'build'; state.t0 = now(); state.total = 0; state.hints = 0; state.stepMistakes = 0; setPower(false); drawScreen('off');
+  say('Restarted. Begin again with the power supply.'); refreshButtons();
+}
+function powerOn() {
+  if (state.phase !== 'power') return;
+  initAudio(); state.phase = 'booting'; state.boot = now(); state.tEnd = 0; setPower(true); sfx.click(); refreshButtons(); drawPanel();
+}
+function onButton(id) {
+  sfx.click();
+  if (id === 'apart') disassemble();
+  else if (id === 'hint') showHint();
+  else if (id === 'restart') restartBuild();
+  else if (id === 'show') startIntro();
+  else if (id === 'again') disassemble();
+  else if (id === 'levels') { state.menu = true; refreshButtons(); drawPanel(); }
+  else if (id === 'back') { state.menu = false; refreshButtons(); drawPanel(); }
+  else if (id === 'lvl1') { state.menu = false; startIntro(); }
+}
+
+/* ---------------- monitor screens ---------------- */
+let screenMode = 'off';
+function drawWallpaper(g) {
+  const gr = g.createLinearGradient(0, 0, SW, SH); gr.addColorStop(0, '#0a1e46'); gr.addColorStop(.55, '#0f4c8a'); gr.addColorStop(1, '#0b2a5e'); g.fillStyle = gr; g.fillRect(0, 0, SW, SH);
+  for (let i = 0; i < 5; i++) { const rg = g.createRadialGradient(780 + i * 40, 330 - i * 10, 10, 780 + i * 40, 330, 330 - i * 40); rg.addColorStop(0, `rgba(120,200,255,${.28 - i * .04})`); rg.addColorStop(1, 'rgba(120,200,255,0)'); g.fillStyle = rg; g.beginPath(); g.ellipse(760, 360, 420 - i * 50, 190 - i * 20, -.5 + i * .2, 0, 7); g.fill(); }
+}
+function drawTaskbar(g) {
+  g.fillStyle = 'rgba(28,32,40,.86)'; g.fillRect(0, SH - 58, SW, 58);
+  const cols = ['#4aa3ff', '#ffc247', '#3ddc84', '#ff6b6b', '#b88cff', '#5fd3e0'];
+  cols.forEach((c, i) => { g.fillStyle = c; rr(g, SW / 2 - 170 + i * 58, SH - 47, 36, 36, 9); g.fill(); });
+  g.fillStyle = '#eef2f6'; g.font = F(600, 20); g.textAlign = 'right'; const d = new Date(); g.fillText(d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), SW - 24, SH - 33); g.fillText(d.toLocaleDateString(), SW - 24, SH - 10); g.textAlign = 'left';
+}
+function drawScreen(mode, k = 0) {
+  screenMode = mode; const g = scr; g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+  g.fillStyle = '#000'; g.fillRect(0, 0, SW, SH);
+  if (mode === 'nosignal') { g.fillStyle = '#1b1f26'; rr(g, SW / 2 - 200, SH / 2 - 50, 400, 100, 14); g.fill(); g.fillStyle = '#c9d4de'; g.font = F(600, 34); g.textAlign = 'center'; g.fillText('No signal', SW / 2, SH / 2 + 12); }
+  if (mode === 'post') {
+    g.fillStyle = '#05070a'; g.fillRect(0, 0, SW, SH);
+    g.fillStyle = '#eef2f6'; g.font = F(800, 38); g.fillText('PC BUILD LAB  UEFI  v2.14', 60, 80);
+    g.fillStyle = '#9fb0c0'; g.font = F(400, 26); g.fillText('Power-on self-test', 60, 120);
+    const n = Math.min(slots.length, Math.floor(k / .3));
+    g.font = '26px "Courier New", monospace';
+    for (let i = 0; i < n; i++) { const yy = 180 + i * 38; g.fillStyle = '#c9d4de'; g.fillText(slots[i].post, 60, yy); g.fillStyle = '#3ddc84'; g.fillText('[ OK ]', SW - 190, yy); }
+    if (n >= slots.length) { g.fillStyle = '#3ddc84'; g.font = F(800, 30); g.fillText('All 12 components passed.  Booting from NVMe SSD…', 60, SH - 40); }
+  }
+  if (mode === 'boot') {
+    g.fillStyle = '#000'; g.fillRect(0, 0, SW, SH);
+    for (let i = 0; i < 6; i++) { const a = k * 5 - i * .38; g.fillStyle = `rgba(255,255,255,${1 - i * .15})`; g.beginPath(); g.arc(SW / 2 + Math.cos(a) * 34, 420 + Math.sin(a) * 34, 5.5, 0, 7); g.fill(); }
+    g.fillStyle = '#eef2f6'; g.font = F(400, 32); g.textAlign = 'center'; g.fillText('Starting Windows', SW / 2, 540);
+  }
+  if (mode === 'desktop' || mode === 'success') {
+    drawWallpaper(g); drawTaskbar(g);
+    ['This PC', 'Recycle Bin', 'Documents'].forEach((s, i) => { g.fillStyle = 'rgba(255,255,255,.85)'; rr(g, 34, 30 + i * 100, 50, 46, 8); g.fill(); g.fillStyle = '#eef2f6'; g.font = F(400, 16); g.textAlign = 'center'; g.fillText(s, 59, 96 + i * 100); g.textAlign = 'left'; });
+    const wx = 330, wy = 150, ww = 620, wh = mode === 'success' ? 360 : 250;
+    g.fillStyle = 'rgba(0,0,0,.35)'; rr(g, wx + 8, wy + 12, ww, wh, 16); g.fill();
+    g.fillStyle = '#f4f6f9'; rr(g, wx, wy, ww, wh, 16); g.fill();
+    g.fillStyle = '#1b2430'; g.font = F(800, 30);
+    if (mode === 'success') {
+      g.fillText('System check passed', wx + 34, wy + 58);
+      g.font = F(400, 22); g.fillStyle = '#3d4a58';
+      ['Processor, memory and storage detected', 'Graphics card and display working', 'Fans spinning, temperatures normal', 'Windows started correctly'].forEach((s, i) => { g.fillStyle = '#18a85a'; g.font = F(800, 24); g.fillText('✓', wx + 36, wy + 112 + i * 44); g.fillStyle = '#3d4a58'; g.font = F(400, 22); g.fillText(s, wx + 70, wy + 112 + i * 44); });
+      g.fillStyle = '#18a85a'; rr(g, wx + 34, wy + wh - 72, 240, 46, 23); g.fill(); g.fillStyle = '#fff'; g.font = F(800, 22); g.fillText('Your build works', wx + 62, wy + wh - 42);
+    } else {
+      g.fillText('This PC is fully assembled', wx + 34, wy + 64);
+      g.font = F(400, 22); g.fillStyle = '#3d4a58'; wrapText(g, '12 components installed and working. In the headset, look at the labels on the case to see where each part lives.', wx + 34, wy + 110, ww - 68, 32);
+    }
+  }
+  screenTex.needsUpdate = true;
+}
+function updateBoot() {
+  if (state.screenOffAt && now() > state.screenOffAt) { state.screenOffAt = 0; if (screenMode === 'nosignal') drawScreen('off'); }
+  if (state.phase !== 'booting') return;
+  const k = now() - state.boot;
+  if (k < .8) { if (screenMode !== 'off') drawScreen('off'); }
+  else if (k < 5.2) { if (!state.beeped) { state.beeped = true; sfx.post(); } drawScreen('post', k - .8); }
+  else if (k < 5.8) { if (screenMode !== 'off') drawScreen('off'); }
+  else if (k < 9.4) drawScreen('boot', k - 5.8);
+  else { state.beeped = false; drawScreen('success'); state.phase = 'done'; state.tEnd = now(); state.msg = ''; sfx.win(); refreshButtons(); drawPanel(); }
+}
+
+/* ---------------- hands: two XR controllers + the mouse ---------------- */
+const raycaster = new THREE.Raycaster(); const tmpM = new THREE.Matrix4(), tmpV = new V3(), tmpV2 = new V3(), tmpQ = new THREE.Quaternion();
+const hands = [];
+const rayGeo = new THREE.BufferGeometry().setFromPoints([new V3(0, 0, 0), new V3(0, 0, -1)]);
+for (let i = 0; i < 2; i++) {
+  const ctrl = renderer.xr.getController(i); rig.add(ctrl);
+  const line = new THREE.Line(rayGeo, new THREE.LineBasicMaterial({ color: 0x8fd4ff, transparent: true, opacity: .8 })); line.scale.z = 2; ctrl.add(line);
+  const tip = new THREE.Mesh(new THREE.SphereGeometry(.008, 12, 8), new THREE.MeshBasicMaterial({ color: 0xffffff })); tip.visible = false; rig.add(tip);
+  const grip = renderer.xr.getControllerGrip(i); rig.add(grip);
+  const body = add(grip, new THREE.CapsuleGeometry(.017, .07, 6, 12), std(0xe8e9eb, .45, .05), 0, -.01, .04, -1.1);
+  add(grip, new THREE.TorusGeometry(.04, .006, 10, 36), std(0xe8e9eb, .45, .05), 0, .02, -.01, .5);
+  const hand = { type: 'xr', ctrl, line, tip, grip, active: false, held: null, hover: null, previewZone: null, src: null, grabT: 0, turnLock: false };
+  ctrl.addEventListener('connected', e => { hand.src = e.data; hand.active = true; });
+  ctrl.addEventListener('disconnected', () => { hand.active = false; hand.src = null; });
+  const down = () => press(hand), up = () => { if (hand.held && now() - hand.grabT > .3) release(hand); };
+  ctrl.addEventListener('selectstart', down); ctrl.addEventListener('selectend', up);
+  ctrl.addEventListener('squeezestart', down); ctrl.addEventListener('squeezeend', up);
+  hands.push(hand);
+}
+const mouseHand = { type: 'mouse', active: true, held: null, hover: null, previewZone: null, holdDist: .8 };
+hands.push(mouseHand);
+const ndc = new THREE.Vector2(9, 9); let downXY = null;
+renderer.domElement.addEventListener('pointermove', e => { ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); });
+renderer.domElement.addEventListener('pointerdown', e => { downXY = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', e => { if (!downXY || e.button !== 0) return; const d = Math.hypot(e.clientX - downXY[0], e.clientY - downXY[1]); downXY = null; if (d < 6) { ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); updateHand(mouseHand); press(mouseHand); } });
+renderer.domElement.addEventListener('pointerleave', () => ndc.set(9, 9));
+renderer.xr.addEventListener('sessionstart', () => { initAudio(); mouseHand.active = false; if (mouseHand.held) { returnToBench(mouseHand.held); mouseHand.held = null; } document.getElementById('hud').style.display = 'none'; });
+renderer.xr.addEventListener('sessionend', () => { mouseHand.active = true; rig.rotation.y = 0; document.getElementById('hud').style.display = ''; });
+
+function setRay(hand) {
+  if (hand.type === 'mouse') raycaster.setFromCamera(ndc, camera);
+  else { tmpM.identity().extractRotation(hand.ctrl.matrixWorld); raycaster.ray.origin.setFromMatrixPosition(hand.ctrl.matrixWorld); raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tmpM); }
+  raycaster.far = 6; return raycaster;
+}
+function interactables() {
+  const list = [];
+  if (state.phase === 'build') for (const p of parts) if (p.state === 'bench') list.push(p.obj);
+  for (const b of buttons) if (b.enabled && b.mesh.visible) list.push(b.mesh);
+  list.push(panelMesh);
+  if (state.phase === 'power') list.push(powerBtn);
+  return list;
+}
+function ownerOf(o) { while (o) { if (ownerMap.has(o)) return { type: 'part', part: ownerMap.get(o) }; if (o.userData.button) return { type: 'button', button: o.userData.button }; if (o.userData.power) return { type: 'power' }; if (o === panelMesh) return { type: 'panel' }; o = o.parent; } return null; }
+function activeZones() { return slots.filter(s => !s.filled).map(s => s.zone); }
+function pickZone(hand, part) {
+  const zs = activeZones();
+  if (hand.type === 'xr') {
+    const pc = partWorldCenter(part, tmpV2); let best = null, bd = 1e9;
+    for (const z of zs) { const d = z.getWorldPosition(tmpV).distanceTo(pc), s = z.userData.slot, lim = Math.max(.07, s.radius * .55); if (d < lim) { const sc = d - (s.kind === part.kind ? 1 : 0); if (sc < bd) { bd = sc; best = z; } } }
+    if (best) return best;
+  }
+  setRay(hand); const hits = raycaster.intersectObjects(zs, false).filter(h => h.distance < 5);
+  if (!hits.length) return null; const m = hits.find(h => h.object.userData.slot.kind === part.kind); return (m || hits[0]).object;
+}
+function updateHand(hand) {
+  if (!hand.active) return;
+  if (hand.type === 'xr' && !hand.ctrl.visible) return;
+  if (hand.held) {
+    hand.previewZone = pickZone(hand, hand.held); hand.hover = null;
+    if (hand.type === 'mouse' && !isTweening(hand.held.obj)) {
+      const p = hand.held, o = p.obj; let target, tq = null;
+      if (hand.previewZone) { target = hand.previewZone.getWorldPosition(new V3()); tq = hand.previewZone.getWorldQuaternion(new THREE.Quaternion()); }
+      else { setRay(hand); target = raycaster.ray.at(hand.holdDist, new V3()); }
+      if (tq) o.quaternion.slerp(tq, .3); else o.quaternion.slerp(p.bench.quat, .15);
+      const c = p.center.clone().multiply(o.scale).applyQuaternion(o.quaternion);
+      o.position.lerp(target.sub(c), .35);
+    }
+    if (hand.type === 'xr') { hand.line.scale.z = 2; hand.tip.visible = false; }
+    return;
+  }
+  setRay(hand);
+  const hits = raycaster.intersectObjects(interactables(), true);
+  const h = hits[0]; hand.hover = h ? ownerOf(h.object) : null;
+  if (hand.type === 'xr') { const dist = h ? h.distance : 2; hand.line.scale.z = dist; hand.tip.visible = !!h; if (h) hand.tip.position.copy(rig.worldToLocal(h.point.clone())); }
+  // poke the power button with the controller
+  if (hand.type === 'xr' && state.phase === 'power') { const cp = tmpV.setFromMatrixPosition(hand.grip.matrixWorld), bpw = powerBtn.getWorldPosition(tmpV2); if (cp.distanceTo(bpw) < .05) powerOn(); }
+}
+function press(hand) {
+  initAudio();
+  if (hand.held) { release(hand); return; }
+  const h = hand.hover; if (!h) return;
+  if (h.type === 'part') grab(hand, h.part);
+  else if (h.type === 'button') onButton(h.button.id);
+  else if (h.type === 'power') powerOn();
+  else if (h.type === 'panel' && state.menu) { }
+}
+function grab(hand, part) {
+  if (state.phase !== 'build' || part.state !== 'bench') return;
+  for (const o of hands) if (o !== hand && o.held === part) return;
+  cancelTween(part.obj); part.state = 'held'; hand.held = part; hand.grabT = now(); part.label.visible = false;
+  sfx.pick(); haptic(hand, .3, 40);
+  if (hand.type === 'xr') {
+    hand.ctrl.attach(part.obj); const o = part.obj;
+    const c = part.center.clone().multiply(o.scale).applyQuaternion(o.quaternion);
+    tween(o, { pos: new V3(0, 0, -.16).sub(c), dur: .25 });
+  } else {
+    scene.attach(part.obj); hand.holdDist = Math.min(1.3, Math.max(.45, camera.position.distanceTo(partWorldCenter(part)) * .7));
+  }
+  say(`Holding: ${part.name}. Place it in the case.`, '#cfe1f0');
+}
+function release(hand) {
+  const p = hand.held; if (!p) return;
+  const zone = hand.previewZone || pickZone(hand, p);
+  hand.held = null; hand.previewZone = null; cancelTween(p.obj); scene.attach(p.obj);
+  const ok = evaluate(p, zone);
+  if (zone) haptic(hand, ok ? .5 : 1, ok ? 60 : 220);
+}
+
+/* ---------------- per-frame effects ---------------- */
+let rgbHue = 0;
+function setEmissive(part, color, k) {
+  const key = color ? color.getHexString() + (k * 50 | 0) : 'none'; if (part.emKey === key) return; part.emKey = key;
+  for (const m of part.mats) { if (color) { m.emissive.copy(color); m.emissiveIntensity = k; } else { m.emissive.setRGB(0, 0, 0); m.emissiveIntensity = 1; } }
+}
+function updateFX(dt) {
+  const t = now();
+  const hovered = new Set(hands.filter(h => h.active && h.hover?.type === 'part').map(h => h.hover.part));
+  for (const p of parts) {
+    let c = null, k = 0;
+    if (p.flash) { const f = (t - p.flash.t0) / p.flash.dur; if (f >= 1) p.flash = null; else { c = p.flash.color; k = .9 * (1 - f) * (0.75 + .25 * Math.sin(t * 20)); } }
+    if (!c && p === hintPart && p.state === 'bench') { c = AMBER; k = .25 + .25 * Math.sin(t * 5); }
+    if (!c && hovered.has(p)) { c = HOVER; k = .22; }
+    if (!c && hands.some(h => h.held === p)) { c = HOVER; k = .12; }
+    setEmissive(p, c, k);
+    p.label.visible = p.state === 'bench' && (state.phase === 'build');
+  }
+  for (const s of slots) {
+    const z = s.zone, m = z.material, f = z.userData.flash;
+    if (f) { const u = (t - f.t0) / f.dur; if (u >= 1) z.userData.flash = null; else { m.color.copy(f.color); m.opacity = .4 * (1 - u); continue; } }
+    const prev = hands.some(h => h.previewZone === z);
+    m.color.set(0xffffff); m.opacity = prev ? .12 + .05 * Math.sin(t * 8) : 0;
+  }
+  ghostMat.opacity = .22 + .16 * Math.sin(t * 4);
+  if (state.phase === 'power') { powerRingMat.emissive.set(0xffb300); powerRingMat.emissiveIntensity = 1.2 + Math.sin(t * 6); }
+  // fans + RGB
+  for (const sp of spinners) { sp.speed += ((state.powered ? 28 : 0) - sp.speed) * Math.min(1, dt * (state.powered ? 1.2 : .7)); sp.rotor.rotation.z += sp.speed * dt; }
+  rgbHue = (rgbHue + dt * .05) % 1;
+  rgbMats.forEach((m, i) => { if (state.powered) { m.emissive.setHSL((rgbHue + i * .04) % 1, .9, .55); m.emissiveIntensity = 2.2; } else { m.emissive.setRGB(0, 0, 0); } });
+  if (state.phase === 'intro' && !isTweening(caseGroup)) caseGroup.rotation.y = Math.sin(t * .35) * .3;
+  for (const b of buttons) { const hv = hands.some(h => h.active && h.hover?.type === 'button' && h.hover.button === b); if (hv !== b.hover) { b.hover = hv; drawButton(b); } }
+  renderer.domElement.style.cursor = mouseHand.hover && mouseHand.hover.type !== 'panel' ? 'pointer' : mouseHand.held ? 'grabbing' : '';
+}
+function snapTurn() {
+  if (!renderer.xr.isPresenting) return;
+  for (const h of hands) {
+    if (h.type !== 'xr' || !h.src?.gamepad) continue; const ax = h.src.gamepad.axes[2] || 0;
+    if (Math.abs(ax) > .7 && !h.turnLock) { h.turnLock = true; rig.rotation.y -= Math.sign(ax) * Math.PI / 6; }
+    if (Math.abs(ax) < .3) h.turnLock = false;
+  }
+}
+
+/* ---------------- start ---------------- */
+let last = now(), lastPanel = 0;
+startIntro();
+document.getElementById('load').remove();
+renderer.setAnimationLoop(() => {
+  const t = now(), dt = Math.min(.05, t - last); last = t;
+  updateTweens(); snapTurn();
+  for (const h of hands) updateHand(h);
+  updateFX(dt); updateBoot();
+  if ((state.phase === 'build' || state.phase === 'power') && t - lastPanel > 1) { lastPanel = t; drawPanel(); }
+  if (!renderer.xr.isPresenting) controls.update();
+  renderer.render(scene, camera);
+});
+window.__game = { powerOn, state, slots, parts, onButton, evaluate, caseGroup, camera, controls, renderer, scene, hands, grab, release, pickZone };
+</script>
+</body>
+</html>
